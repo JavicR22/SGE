@@ -1,0 +1,154 @@
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+
+variables:
+  PYTHON_VERSION: '3.12'
+  NODE_VERSION: '20'
+  DOCKER_REGISTRY: 'sgeregistry.azurecr.io'
+
+stages:
+
+# ============================================================
+# STAGE 1: Backend Django (pytest)
+# ============================================================
+- stage: Backend
+  displayName: 'Backend – Django Tests'
+  jobs:
+  - job: TestBackend
+    pool:
+      vmImage: 'ubuntu-latest'
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_DB: sge_test
+          POSTGRES_USER: sge_user
+          POSTGRES_PASSWORD: sge_password
+        ports:
+          - 5432:5432
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '$(PYTHON_VERSION)'
+
+    - script: |
+        cd backend
+        pip install -r requirements.txt
+      displayName: 'Instalar dependencias Python'
+
+    - script: |
+        cd backend
+        cp .env.example .env
+        echo "DB_HOST=localhost" >> .env
+        echo "DB_NAME=sge_test" >> .env
+        python manage.py migrate --settings=config.settings.development
+        pytest --cov=apps --cov-report=xml --cov-fail-under=70 -v
+      displayName: 'Ejecutar pruebas pytest + cobertura'
+      env:
+        DJANGO_SETTINGS_MODULE: config.settings.development
+
+    - task: PublishCodeCoverageResults@1
+      inputs:
+        codeCoverageTool: 'Cobertura'
+        summaryFileLocation: 'backend/coverage.xml'
+
+# ============================================================
+# STAGE 2: Frontend React (Vitest)
+# ============================================================
+- stage: Frontend
+  displayName: 'Frontend – React Tests + Build'
+  dependsOn: []
+  jobs:
+  - job: TestFrontend
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - task: NodeTool@0
+      inputs:
+        versionSpec: '$(NODE_VERSION)'
+
+    - script: |
+        cd frontend
+        npm ci
+      displayName: 'Instalar dependencias npm'
+
+    - script: |
+        cd frontend
+        npm run test -- --coverage --reporter=verbose
+      displayName: 'Ejecutar pruebas Vitest'
+
+    - script: |
+        cd frontend
+        npm run build
+      displayName: 'Build React (Vite)'
+
+# ============================================================
+# STAGE 3: Docker Build & Push (solo rama main)
+# ============================================================
+- stage: Docker
+  displayName: 'Docker – Build & Push'
+  dependsOn:
+    - Backend
+    - Frontend
+  condition: and(succeeded('Backend'), succeeded('Frontend'), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - job: DockerBuild
+    pool:
+      vmImage: 'ubuntu-latest'
+    steps:
+    - task: Docker@2
+      displayName: 'Build & Push Backend'
+      inputs:
+        containerRegistry: 'AzureContainerRegistry'
+        repository: 'sge-backend'
+        command: 'buildAndPush'
+        dockerfile: 'docker/Dockerfile.backend'
+        buildContext: 'backend'
+        tags: |
+          $(Build.BuildId)
+          latest
+
+    - task: Docker@2
+      displayName: 'Build & Push Frontend'
+      inputs:
+        containerRegistry: 'AzureContainerRegistry'
+        repository: 'sge-frontend'
+        command: 'buildAndPush'
+        dockerfile: 'docker/Dockerfile.frontend'
+        buildContext: 'frontend'
+        tags: |
+          $(Build.BuildId)
+          latest
+
+# ============================================================
+# STAGE 4: Deploy (Azure App Service)
+# ============================================================
+- stage: Deploy
+  displayName: 'Deploy – Azure App Service'
+  dependsOn: Docker
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+  - deployment: DeployProd
+    environment: 'production'
+    pool:
+      vmImage: 'ubuntu-latest'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: AzureWebAppContainer@1
+            displayName: 'Deploy Backend'
+            inputs:
+              azureSubscription: 'AzureServiceConnection'
+              appName: 'sge-backend-app'
+              containers: '$(DOCKER_REGISTRY)/sge-backend:$(Build.BuildId)'
+
+          - task: AzureWebAppContainer@1
+            displayName: 'Deploy Frontend'
+            inputs:
+              azureSubscription: 'AzureServiceConnection'
+              appName: 'sge-frontend-app'
+              containers: '$(DOCKER_REGISTRY)/sge-frontend:$(Build.BuildId)'
